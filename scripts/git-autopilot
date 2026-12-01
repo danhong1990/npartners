@@ -1,0 +1,210 @@
+#!/bin/bash
+set -u
+
+LABEL="com.npartners.git-autopilot"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO="${GIT_AUTOPILOT_REPO:-$(cd "$SCRIPT_DIR/.." && pwd)}"
+STATE_DIR="${GIT_AUTOPILOT_STATE_DIR:-$HOME/.git-autopilot}"
+PLIST_PATH="$HOME/Library/LaunchAgents/$LABEL.plist"
+GIT_BIN="$(command -v git || true)"
+
+timestamp() {
+  date '+%Y-%m-%dT%H:%M:%S%z'
+}
+
+log() {
+  printf '[%s] %s\n' "$(timestamp)" "$1"
+}
+
+fail() {
+  log "ERROR: $1" >&2
+  mkdir -p "$STATE_DIR"
+  printf '%s\n' "$1" > "$STATE_DIR/last-error"
+  exit 1
+}
+
+require_git() {
+  [ -n "$GIT_BIN" ] || fail "git을 찾을 수 없습니다."
+  "$GIT_BIN" -C "$REPO" rev-parse --git-dir >/dev/null 2>&1 ||
+    fail "$REPO 는 Git 저장소가 아닙니다."
+}
+
+has_conflict() {
+  local git_dir
+  git_dir="$("$GIT_BIN" -C "$REPO" rev-parse --absolute-git-dir 2>/dev/null)" ||
+    return 1
+
+  [ -d "$git_dir/rebase-merge" ] ||
+    [ -d "$git_dir/rebase-apply" ] ||
+    [ -n "$("$GIT_BIN" -C "$REPO" diff --name-only --diff-filter=U 2>/dev/null)" ]
+}
+
+notify_conflict() {
+  local marker="$STATE_DIR/conflict-notified"
+
+  [ -f "$marker" ] && return
+  touch "$marker"
+
+  /usr/bin/osascript -e \
+    'display notification "앱에서 “Git Autopilot 충돌 해결해줘”라고 요청하세요." with title "Git Autopilot"' \
+    >/dev/null 2>&1 || true
+}
+
+tick() {
+  require_git
+  mkdir -p "$STATE_DIR"
+  timestamp > "$STATE_DIR/last-run"
+
+  # 충돌로 rebase가 멈춘 동안에는 HEAD가 브랜치에서 떨어지므로 충돌을 먼저 확인한다.
+  if has_conflict; then
+    notify_conflict
+    fail "해결되지 않은 Git 충돌이 있습니다."
+  fi
+
+  local branch
+  branch="$("$GIT_BIN" -C "$REPO" symbolic-ref --short HEAD 2>/dev/null || true)"
+  [ "$branch" = "main" ] || fail "현재 브랜치가 main이 아니어서 자동 동기화를 건너뜁니다."
+
+  rm -f "$STATE_DIR/conflict-notified"
+
+  local output
+
+  # 1) 로컬 변경을 모두 커밋한다.
+  if [ -n "$("$GIT_BIN" -C "$REPO" status --porcelain 2>/dev/null)" ]; then
+    "$GIT_BIN" -C "$REPO" add -A ||
+      fail "변경사항을 스테이징하지 못했습니다."
+    output="$("$GIT_BIN" -C "$REPO" commit -m "autopilot: $(hostname -s) $(timestamp)" 2>&1)" || {
+      printf '%s\n' "$output" > "$STATE_DIR/last-error"
+      fail "자동 커밋에 실패했습니다. git user.name/user.email 설정을 확인하세요."
+    }
+    log "$output"
+  fi
+
+  # 2) 원격 변경을 받아 내 커밋을 그 위로 올린다.
+  if output="$("$GIT_BIN" -C "$REPO" pull --rebase --autostash origin main 2>&1)"; then
+    log "$output"
+  else
+    printf '%s\n' "$output" > "$STATE_DIR/last-error"
+    log "$output" >&2
+    has_conflict && notify_conflict
+    exit 1
+  fi
+
+  if has_conflict; then
+    printf '%s\n' "$output" > "$STATE_DIR/last-error"
+    notify_conflict
+    return 1
+  fi
+
+  # 3) 원격에 없는 커밋이 있으면 푸시한다.
+  if [ "$("$GIT_BIN" -C "$REPO" rev-list --count origin/main..HEAD 2>/dev/null || echo 0)" -gt 0 ]; then
+    if output="$("$GIT_BIN" -C "$REPO" push origin main 2>&1)"; then
+      log "$output"
+    else
+      printf '%s\n' "$output" > "$STATE_DIR/last-error"
+      log "$output" >&2
+      exit 1
+    fi
+  fi
+
+  timestamp > "$STATE_DIR/last-success"
+  rm -f "$STATE_DIR/last-error"
+}
+
+install_autopilot() {
+  require_git
+
+  local interval="${1:-300}"
+  case "$interval" in
+    ''|*[!0-9]*) fail "실행 주기는 초 단위 숫자여야 합니다." ;;
+  esac
+  [ "$interval" -ge 60 ] || fail "실행 주기는 최소 60초여야 합니다."
+
+  "$GIT_BIN" -C "$REPO" ls-remote origin HEAD >/dev/null 2>&1 ||
+    fail "GitHub origin에 접근할 수 없습니다."
+
+  mkdir -p "$STATE_DIR" "$HOME/Library/LaunchAgents"
+
+  local script_xml state_xml temporary_plist
+  script_xml="$(printf '%s' "$SCRIPT_DIR/git-autopilot" |
+    sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g')"
+  state_xml="$(printf '%s' "$STATE_DIR" |
+    sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g')"
+  temporary_plist="$(mktemp "$STATE_DIR/launchd.XXXXXX")"
+
+  {
+    printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>'
+    printf '%s\n' '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
+    printf '%s\n' '<plist version="1.0">'
+    printf '%s\n' '<dict>'
+    printf '  <key>Label</key><string>%s</string>\n' "$LABEL"
+    printf '%s\n' '  <key>ProgramArguments</key>'
+    printf '%s\n' '  <array>'
+    printf '    <string>%s</string>\n' "$script_xml"
+    printf '%s\n' '    <string>tick</string>'
+    printf '%s\n' '  </array>'
+    printf '%s\n' '  <key>RunAtLoad</key><true/>'
+    printf '  <key>StartInterval</key><integer>%s</integer>\n' "$interval"
+    printf '  <key>StandardOutPath</key><string>%s/autopilot.log</string>\n' "$state_xml"
+    printf '  <key>StandardErrorPath</key><string>%s/autopilot.err</string>\n' "$state_xml"
+    printf '%s\n' '</dict>'
+    printf '%s\n' '</plist>'
+  } > "$temporary_plist"
+
+  /usr/bin/plutil -lint "$temporary_plist" >/dev/null ||
+    fail "launchd 설정 파일 검증에 실패했습니다."
+
+  mv "$temporary_plist" "$PLIST_PATH"
+
+  local domain="gui/$(id -u)"
+  /bin/launchctl bootout "$domain/$LABEL" >/dev/null 2>&1 || true
+  /bin/launchctl bootstrap "$domain" "$PLIST_PATH" ||
+    fail "launchd 등록에 실패했습니다."
+  /bin/launchctl kickstart "$domain/$LABEL" >/dev/null 2>&1 || true
+
+  log "설치 완료: ${interval}초마다 팀 변경사항을 받고 내 변경사항을 커밋·푸시합니다."
+}
+
+status_autopilot() {
+  local domain="gui/$(id -u)"
+
+  if /bin/launchctl print "$domain/$LABEL" >/dev/null 2>&1; then
+    printf 'Git Autopilot: 실행 중\n'
+  else
+    printf 'Git Autopilot: 설치되지 않았거나 중지됨\n'
+  fi
+
+  [ -f "$STATE_DIR/last-run" ] &&
+    printf '마지막 실행: %s\n' "$(cat "$STATE_DIR/last-run")"
+  [ -f "$STATE_DIR/last-success" ] &&
+    printf '마지막 성공: %s\n' "$(cat "$STATE_DIR/last-success")"
+  [ -f "$STATE_DIR/last-error" ] &&
+    printf '마지막 오류: %s\n' "$(cat "$STATE_DIR/last-error")"
+}
+
+uninstall_autopilot() {
+  local domain="gui/$(id -u)"
+
+  /bin/launchctl bootout "$domain/$LABEL" >/dev/null 2>&1 || true
+  rm -f "$PLIST_PATH"
+  log "Git Autopilot을 제거했습니다. 로그는 $STATE_DIR 에 남아 있습니다."
+}
+
+case "${1:-}" in
+  tick)
+    tick
+    ;;
+  install)
+    install_autopilot "${2:-300}"
+    ;;
+  status)
+    status_autopilot
+    ;;
+  uninstall)
+    uninstall_autopilot
+    ;;
+  *)
+    printf '사용법: %s {install [초]|tick|status|uninstall}\n' "$0"
+    exit 2
+    ;;
+esac

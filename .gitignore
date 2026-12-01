@@ -1,0 +1,18 @@
+.DS_Store
+.obsidian/
+.claude/settings.local.json
+payload.json
+.omc/
+
+# 비밀값 — Autopilot이 자동 푸시하므로 커밋되지 않게 막는다
+.env
+.env.*
+*.pem
+*.key
+
+# Windows 자동 생성 파일
+Thumbs.db
+desktop.ini
+
+# Office 임시 잠금 파일
+~$*
