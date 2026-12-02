@@ -8,7 +8,7 @@ A completed investment's executed terms and hard data go here.
 ---
 type: investment
 slug: example-labs-series-a-2026
-company: '[[portfolio/example-labs]]'
+company: '[[portfolio/001-example-labs]]'
 originating_deal: '[[deals/example-labs-series-a-2026]]'
 round: series-a
 invested_on: 2026-08-05
